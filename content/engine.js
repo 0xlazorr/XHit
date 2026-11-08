@@ -4,8 +4,48 @@
  * Optimized for Background Tabs, Zero Virtualization Thrashing, and Anti-Rate-Limit Protection
  */
 
+const EngineState = Object.freeze({
+  IDLE: 'IDLE',
+  STARTING: 'STARTING',
+  SCANNING: 'SCANNING',
+  PROCESSING: 'PROCESSING',
+  COOLDOWN: 'COOLDOWN',
+  PAUSED: 'PAUSED',
+  TRANSITIONING: 'TRANSITIONING',
+  COMPLETED: 'COMPLETED',
+  STOPPED: 'STOPPED',
+});
+
+class EngineFSM {
+  constructor() {
+    this.state = EngineState.IDLE;
+    this.validTransitions = {
+      [EngineState.IDLE]: [EngineState.STARTING, EngineState.STOPPED],
+      [EngineState.STARTING]: [EngineState.SCANNING, EngineState.STOPPED, EngineState.IDLE],
+      [EngineState.SCANNING]: [EngineState.PROCESSING, EngineState.TRANSITIONING, EngineState.PAUSED, EngineState.COOLDOWN, EngineState.COMPLETED, EngineState.STOPPED],
+      [EngineState.PROCESSING]: [EngineState.SCANNING, EngineState.COOLDOWN, EngineState.PAUSED, EngineState.STOPPED],
+      [EngineState.COOLDOWN]: [EngineState.SCANNING, EngineState.PAUSED, EngineState.STOPPED],
+      [EngineState.PAUSED]: [EngineState.SCANNING, EngineState.STOPPED],
+      [EngineState.TRANSITIONING]: [EngineState.SCANNING, EngineState.COMPLETED, EngineState.STOPPED],
+      [EngineState.COMPLETED]: [EngineState.IDLE, EngineState.STARTING],
+      [EngineState.STOPPED]: [EngineState.IDLE, EngineState.STARTING],
+    };
+  }
+
+  transitionTo(nextState, reason = '') {
+    if (this.state === nextState) return;
+    const allowed = this.validTransitions[this.state] || [];
+    if (!allowed.includes(nextState)) {
+      console.warn(`[EngineFSM] Invalid state transition: ${this.state} -> ${nextState} (${reason})`);
+      return;
+    }
+    this.state = nextState;
+  }
+}
+
 class XHitEngine {
   constructor() {
+    this.fsm = new EngineFSM();
     this.isRunning = false;
     this.isPaused = false;
     this.currentStage = 'posts'; // 'posts' | 'replies' | 'likes'
@@ -84,6 +124,7 @@ class XHitEngine {
 
   getSnapshot() {
     return {
+      engineState: this.fsm.state,
       isRunning: this.isRunning,
       isPaused: this.isPaused,
       stats: { ...this.stats },
