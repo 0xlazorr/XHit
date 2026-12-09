@@ -148,6 +148,16 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
+  function sendTabMessage(tabId, message, callback) {
+    chrome.tabs.sendMessage(tabId, message, (response) => {
+      if (chrome.runtime.lastError) {
+        if (callback) callback(null);
+        return;
+      }
+      if (callback) callback(response);
+    });
+  }
+
   function saveCurrentSettings() {
     const settings = {
       deletePosts: chkPosts.checked,
@@ -161,7 +171,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     };
     chrome.storage.local.set({ xhit_settings: settings });
     if (isTwitterTab && activeTab) {
-      chrome.tabs.sendMessage(activeTab.id, { action: 'SET_OPTIONS', options: settings });
+      sendTabMessage(activeTab.id, { action: 'SET_OPTIONS', options: settings });
     }
     return settings;
   }
@@ -239,7 +249,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       return;
     }
 
-    chrome.tabs.sendMessage(activeTab.id, { action: 'START', options }, (res) => {
+    sendTabMessage(activeTab.id, { action: 'START', options }, (res) => {
       if (res && res.snapshot) {
         syncUIWithSnapshot(res.snapshot);
       }
@@ -250,7 +260,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   btnPause.addEventListener('click', () => {
     if (!isTwitterTab || !activeTab) return;
     const action = currentState?.isPaused ? 'RESUME' : 'PAUSE';
-    chrome.tabs.sendMessage(activeTab.id, { action }, (res) => {
+    sendTabMessage(activeTab.id, { action }, (res) => {
       if (res && res.snapshot) {
         syncUIWithSnapshot(res.snapshot);
       }
@@ -260,7 +270,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Stop
   btnStop.addEventListener('click', () => {
     if (!isTwitterTab || !activeTab) return;
-    chrome.tabs.sendMessage(activeTab.id, { action: 'STOP' }, (res) => {
+    sendTabMessage(activeTab.id, { action: 'STOP' }, (res) => {
       if (res && res.snapshot) {
         syncUIWithSnapshot(res.snapshot);
       }
@@ -274,7 +284,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   linkShowHud.addEventListener('click', () => {
     if (isTwitterTab && activeTab) {
-      chrome.tabs.sendMessage(activeTab.id, { action: 'SHOW_HUD' });
+      sendTabMessage(activeTab.id, { action: 'SHOW_HUD' });
       window.close();
     }
   });

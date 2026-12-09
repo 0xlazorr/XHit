@@ -43,11 +43,12 @@ class EngineFSM {
   }
 }
 
+const MAX_PROCESSED_TWEET_IDS = 10000;
+const API_TIMEOUT_MS = 15000;
+
 class XHitEngine {
   constructor() {
     this.fsm = new EngineFSM();
-    this.isRunning = false;
-    this.isPaused = false;
     this.currentStage = 'posts'; // 'posts' | 'replies' | 'likes'
     this.currentUser = null;
     this.options = {
@@ -91,6 +92,42 @@ class XHitEngine {
     // Background keepalive interval
     this.keepAliveInterval = null;
     this.setupKeepAlive();
+  }
+
+  get isRunning() {
+    return (
+      this.fsm.state === EngineState.STARTING ||
+      this.fsm.state === EngineState.SCANNING ||
+      this.fsm.state === EngineState.PROCESSING ||
+      this.fsm.state === EngineState.COOLDOWN ||
+      this.fsm.state === EngineState.PAUSED ||
+      this.fsm.state === EngineState.TRANSITIONING
+    );
+  }
+
+  get isPaused() {
+    return this.fsm.state === EngineState.PAUSED;
+  }
+
+  markTweetProcessed(tweetId) {
+    if (!tweetId) return;
+    if (this.processedTweetIds.size >= MAX_PROCESSED_TWEET_IDS) {
+      const oldest = this.processedTweetIds.values().next().value;
+      if (oldest !== undefined) {
+        this.processedTweetIds.delete(oldest);
+      }
+    }
+    this.processedTweetIds.add(tweetId);
+  }
+
+  async fetchWithTimeout(url, options = {}, timeoutMs = API_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Event listener subscription for HUD & Popup
@@ -171,7 +208,7 @@ class XHitEngine {
         const src = s.getAttribute('src');
         if (src && (src.includes('main') || src.includes('endpoints') || src.includes('api'))) {
           // Asynchronously inspect in idle if necessary
-          fetch(src)
+          this.fetchWithTimeout(src, {}, 10000)
             .then((res) => res.text())
             .then((text) => {
               const delMatch = text.match(/queryId\s*:\s*["']([a-zA-Z0-9_-]+)["'].*?operationName\s*:\s*["']DeleteTweet["']/s) ||
@@ -329,7 +366,7 @@ class XHitEngine {
     const url = `https://x.com/i/api/graphql/${queryId}/DeleteTweet`;
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchWithTimeout(url, {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -366,7 +403,7 @@ class XHitEngine {
     const url = `https://x.com/i/api/graphql/${queryId}/DeleteRetweet`;
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchWithTimeout(url, {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -399,7 +436,7 @@ class XHitEngine {
     const url = `https://x.com/i/api/graphql/${queryId}/UnfavoriteTweet`;
 
     try {
-      const res = await fetch(url, {
+      const res = await this.fetchWithTimeout(url, {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -427,21 +464,24 @@ class XHitEngine {
   async start() {
     if (this.isRunning) return;
 
+    this.fsm.transitionTo(EngineState.STARTING, 'start requested');
+
     const user = this.currentUser || this.detectCurrentUser();
+    const safeUser = user && /^[a-zA-Z0-9_]{1,15}$/.test(user) ? user : null;
     const pathParts = window.location.pathname.split('/').filter(Boolean);
-    const isProfilePage = pathParts.length > 0 && user && pathParts[0].toLowerCase() === user.toLowerCase();
+    const isProfilePage = pathParts.length > 0 && safeUser && pathParts[0].toLowerCase() === safeUser.toLowerCase();
 
     // If user is on home/explore/notifications, automatically redirect to their profile
-    if (user && !isProfilePage) {
-      this.notify('redirecting', { user, message: `Redirecting to your profile @${user}...` });
+    if (safeUser && !isProfilePage) {
+      this.notify('redirecting', { user: safeUser, message: `Redirecting to your profile @${safeUser}...` });
       sessionStorage.setItem('xhit_auto_start', '1');
-      window.location.href = `https://x.com/${user}`;
+      this.fsm.transitionTo(EngineState.IDLE, 'redirecting to profile');
+      window.location.href = `https://x.com/${safeUser}`;
       return;
     }
 
-    this.isRunning = true;
-    this.isPaused = false;
     this.consecutiveEmptyScrolls = 0;
+    this.fsm.transitionTo(EngineState.SCANNING, 'engine started');
 
     this.notify('started', { message: 'Engine started in high-efficiency hybrid mode.' });
 
@@ -451,24 +491,29 @@ class XHitEngine {
       console.error('[XHit] Critical error in engine loop:', err);
       this.notify('error', { message: `Engine error: ${err.message}` });
     } finally {
-      this.isRunning = false;
+      if (this.fsm.state !== EngineState.COMPLETED && this.fsm.state !== EngineState.STOPPED) {
+        this.fsm.transitionTo(EngineState.STOPPED, 'loop exited');
+      }
       this.notify('stopped', { message: 'Engine finished or stopped.' });
     }
   }
 
   pause() {
-    this.isPaused = true;
-    this.notify('paused', { message: 'Execution paused.' });
+    if (this.isRunning && !this.isPaused) {
+      this.fsm.transitionTo(EngineState.PAUSED, 'user paused');
+      this.notify('paused', { message: 'Execution paused.' });
+    }
   }
 
   resume() {
-    this.isPaused = false;
-    this.notify('resumed', { message: 'Execution resumed.' });
+    if (this.isPaused) {
+      this.fsm.transitionTo(EngineState.SCANNING, 'user resumed');
+      this.notify('resumed', { message: 'Execution resumed.' });
+    }
   }
 
   stop() {
-    this.isRunning = false;
-    this.isPaused = false;
+    this.fsm.transitionTo(EngineState.STOPPED, 'user stopped');
     this.notify('stopped', { message: 'Engine stopped by user.' });
   }
 
@@ -484,6 +529,7 @@ class XHitEngine {
       if (this.checkRateLimitToast()) {
         await this.handleRateLimitCooldown(30);
       }
+      if (!this.isRunning) break;
 
       // Find all tweet articles currently in DOM
       const tweetArticles = Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
@@ -492,33 +538,47 @@ class XHitEngine {
       for (const article of tweetArticles) {
         if (!this.isRunning) break;
         while (this.isPaused && this.isRunning) await this.sleep(200);
+        if (!this.isRunning) break;
 
         if (this.processedElements.has(article)) {
           continue;
         }
 
+        this.fsm.transitionTo(EngineState.PROCESSING, 'processing tweet');
         const actionResult = await this.processTweet(article);
         this.processedElements.add(article);
 
         if (actionResult.success) {
           processedAnyInBatch = true;
           this.consecutiveEmptyScrolls = 0;
+          if (this.fsm.state === EngineState.PROCESSING) {
+            this.fsm.transitionTo(EngineState.SCANNING, 'item processed');
+          }
           await this.sleep(this.getDelay());
         } else if (actionResult.rateLimited) {
           await this.handleRateLimitCooldown(30);
           break; // break inner loop and retry after cooldown
         } else if (actionResult.skipped) {
           this.stats.skipped++;
+          if (this.fsm.state === EngineState.PROCESSING) {
+            this.fsm.transitionTo(EngineState.SCANNING, 'item skipped');
+          }
           this.notify('item_skipped', { reason: actionResult.reason });
+        } else if (this.fsm.state === EngineState.PROCESSING) {
+          this.fsm.transitionTo(EngineState.SCANNING, 'item finished');
         }
       }
+
+      if (!this.isRunning) break;
 
       // If no tweets were processed in this batch, scroll down to load more
       if (!processedAnyInBatch || tweetArticles.length === 0) {
         const scrolled = await this.scrollTimeline();
         if (!scrolled) {
+          this.fsm.transitionTo(EngineState.TRANSITIONING, 'checking stage transition');
           const transitioned = await this.handleStageTransition();
           if (!transitioned) {
+            this.fsm.transitionTo(EngineState.COMPLETED, 'all stages completed');
             this.notify('completed', { message: 'All items wiped clean!' });
             break;
           }
@@ -530,10 +590,14 @@ class XHitEngine {
   }
 
   async handleRateLimitCooldown(seconds = 30) {
+    this.fsm.transitionTo(EngineState.COOLDOWN, 'rate limit cooldown');
     this.notify('toast_warning', { message: `Rate limit detected! Cooling down for ${seconds}s...` });
     for (let i = seconds; i > 0 && this.isRunning; i--) {
       this.notify('cooldown', { secondsLeft: i });
       await this.sleep(1000);
+    }
+    if (this.fsm.state === EngineState.COOLDOWN) {
+      this.fsm.transitionTo(EngineState.SCANNING, 'cooldown finished');
     }
   }
 
@@ -597,7 +661,7 @@ class XHitEngine {
       if (isReply) this.stats.replies++;
       else this.stats.posts++;
       this.stats.total++;
-      if (tweetId) this.processedTweetIds.add(tweetId);
+      if (tweetId) this.markTweetProcessed(tweetId);
       this.notify('item_deleted', { type: itemType, snippet, dryRun: true });
       await this.sleep(this.getDelay());
       return { success: true };
@@ -610,7 +674,7 @@ class XHitEngine {
         if (isReply) this.stats.replies++;
         else this.stats.posts++;
         this.stats.total++;
-        this.processedTweetIds.add(tweetId);
+        this.markTweetProcessed(tweetId);
 
         // Instantly remove from DOM to prevent layout thrashing and keep memory low
         article.remove();
@@ -676,7 +740,7 @@ class XHitEngine {
 
     // Remove element immediately from DOM
     article.remove();
-    if (tweetId) this.processedTweetIds.add(tweetId);
+    if (tweetId) this.markTweetProcessed(tweetId);
 
     if (isReply) this.stats.replies++;
     else this.stats.posts++;
@@ -700,7 +764,7 @@ class XHitEngine {
       this.highlightElement(article, '#3b82f6');
       this.stats.reposts++;
       this.stats.total++;
-      if (tweetId) this.processedTweetIds.add(tweetId);
+      if (tweetId) this.markTweetProcessed(tweetId);
       this.notify('item_deleted', { type: 'Repost', snippet, dryRun: true });
       await this.sleep(this.getDelay());
       return { success: true };
@@ -712,7 +776,7 @@ class XHitEngine {
       if (apiResult.success) {
         this.stats.reposts++;
         this.stats.total++;
-        this.processedTweetIds.add(tweetId);
+        this.markTweetProcessed(tweetId);
         article.remove();
         this.notify('item_deleted', { type: 'Repost', snippet, stats: this.stats, method: 'api' });
         return { success: true };
@@ -736,7 +800,7 @@ class XHitEngine {
     this.simulateClick(confirmItem);
     await this.sleep(150);
     article.remove();
-    if (tweetId) this.processedTweetIds.add(tweetId);
+    if (tweetId) this.markTweetProcessed(tweetId);
 
     this.stats.reposts++;
     this.stats.total++;
@@ -752,7 +816,7 @@ class XHitEngine {
       this.highlightElement(article, '#ec4899');
       this.stats.likes++;
       this.stats.total++;
-      if (tweetId) this.processedTweetIds.add(tweetId);
+      if (tweetId) this.markTweetProcessed(tweetId);
       this.notify('item_deleted', { type: 'Like', snippet, dryRun: true });
       await this.sleep(this.getDelay());
       return { success: true };
@@ -764,7 +828,7 @@ class XHitEngine {
       if (apiResult.success) {
         this.stats.likes++;
         this.stats.total++;
-        this.processedTweetIds.add(tweetId);
+        this.markTweetProcessed(tweetId);
         article.remove();
         this.notify('item_deleted', { type: 'Like', snippet, stats: this.stats, method: 'api' });
         return { success: true };
@@ -781,7 +845,7 @@ class XHitEngine {
     this.simulateClick(unlikeBtn);
     await this.sleep(120);
     article.remove();
-    if (tweetId) this.processedTweetIds.add(tweetId);
+    if (tweetId) this.markTweetProcessed(tweetId);
 
     this.stats.likes++;
     this.stats.total++;
@@ -823,7 +887,8 @@ class XHitEngine {
     }
 
     const user = this.currentUser || this.detectCurrentUser();
-    if (!user) {
+    const safeUser = user && /^[a-zA-Z0-9_]{1,15}$/.test(user) ? user : null;
+    if (!safeUser) {
       return false;
     }
 
@@ -834,9 +899,9 @@ class XHitEngine {
       if (this.options.deleteReplies) {
         this.currentStage = 'replies';
         this.consecutiveEmptyScrolls = 0;
-        this.notify('transition', { nextStage: 'Replies & Comments', url: `/${user}/with_replies` });
+        this.notify('transition', { nextStage: 'Replies & Comments', url: `/${safeUser}/with_replies` });
         sessionStorage.setItem('xhit_auto_start', '1');
-        window.location.href = `https://x.com/${user}/with_replies`;
+        window.location.href = `https://x.com/${safeUser}/with_replies`;
         return true;
       }
     }
@@ -846,9 +911,9 @@ class XHitEngine {
       if (this.options.deleteLikes) {
         this.currentStage = 'likes';
         this.consecutiveEmptyScrolls = 0;
-        this.notify('transition', { nextStage: 'Likes', url: `/${user}/likes` });
+        this.notify('transition', { nextStage: 'Likes', url: `/${safeUser}/likes` });
         sessionStorage.setItem('xhit_auto_start', '1');
-        window.location.href = `https://x.com/${user}/likes`;
+        window.location.href = `https://x.com/${safeUser}/likes`;
         return true;
       }
     }

@@ -38,6 +38,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // Message listener for background tasks
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  // Reject messages not originating from this extension
+  if (sender.id !== chrome.runtime.id) {
+    sendResponse({ success: false, error: 'Unauthorized sender' });
+    return false;
+  }
+
   if (request.action === 'OPEN_ARCHIVE_VIEW') {
     chrome.tabs.create({ url: chrome.runtime.getURL('archive/archive.html') });
     sendResponse({ success: true });
@@ -45,21 +51,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'OPEN_TWITTER_PROFILE') {
-    const handle = request.handle || '';
-    chrome.tabs.create({ url: handle ? `https://x.com/${handle}` : 'https://x.com/' });
+    const rawHandle = typeof request.handle === 'string' ? request.handle.trim().replace(/^@/, '') : '';
+    const safeHandle = /^[a-zA-Z0-9_]{1,15}$/.test(rawHandle) ? rawHandle : '';
+    chrome.tabs.create({ url: safeHandle ? `https://x.com/${safeHandle}` : 'https://x.com/' });
     sendResponse({ success: true });
     return true;
   }
 
-  // Retrieve Twitter/X session cookies for background & archive wiper execution
+  // Retrieve Twitter/X CSRF cookie (ct0) for extension-page archive wiper execution.
+  // Never expose HttpOnly auth_token; fetch with credentials:'include' attaches it automatically.
   if (request.action === 'GET_SESSION_TOKENS') {
+    const extOrigin = chrome.runtime.getURL('');
+    if (!sender.url || !sender.url.startsWith(extOrigin)) {
+      sendResponse({ success: false, error: 'Restricted to extension pages' });
+      return false;
+    }
+
     chrome.cookies.get({ url: 'https://x.com', name: 'ct0' }, (ct0Cookie) => {
-      chrome.cookies.get({ url: 'https://x.com', name: 'auth_token' }, (authCookie) => {
-        sendResponse({
-          success: !!ct0Cookie,
-          ct0: ct0Cookie ? ct0Cookie.value : null,
-          authToken: authCookie ? authCookie.value : null
-        });
+      sendResponse({
+        success: !!ct0Cookie,
+        ct0: ct0Cookie ? ct0Cookie.value : null
       });
     });
     return true;

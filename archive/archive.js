@@ -26,10 +26,46 @@ document.addEventListener('DOMContentLoaded', () => {
   const progressStatus = document.getElementById('progress-status');
   const tweetsTbody = document.getElementById('tweets-tbody');
 
+  const ArchiveWiperState = Object.freeze({
+    IDLE: 'IDLE',
+    VERIFYING: 'VERIFYING',
+    WIPING: 'WIPING',
+    COOLDOWN: 'COOLDOWN',
+    STOPPING: 'STOPPING',
+    COMPLETED: 'COMPLETED',
+    ERROR: 'ERROR'
+  });
+
+  const ARCHIVE_FSM_TRANSITIONS = Object.freeze({
+    [ArchiveWiperState.IDLE]: [ArchiveWiperState.VERIFYING],
+    [ArchiveWiperState.VERIFYING]: [ArchiveWiperState.WIPING, ArchiveWiperState.IDLE, ArchiveWiperState.ERROR],
+    [ArchiveWiperState.WIPING]: [ArchiveWiperState.COOLDOWN, ArchiveWiperState.STOPPING, ArchiveWiperState.COMPLETED, ArchiveWiperState.ERROR],
+    [ArchiveWiperState.COOLDOWN]: [ArchiveWiperState.WIPING, ArchiveWiperState.STOPPING, ArchiveWiperState.ERROR],
+    [ArchiveWiperState.STOPPING]: [ArchiveWiperState.IDLE, ArchiveWiperState.COMPLETED],
+    [ArchiveWiperState.COMPLETED]: [ArchiveWiperState.IDLE, ArchiveWiperState.VERIFYING],
+    [ArchiveWiperState.ERROR]: [ArchiveWiperState.IDLE, ArchiveWiperState.VERIFYING]
+  });
+
+  let wiperState = ArchiveWiperState.IDLE;
+
+  function transitionWiperState(nextState) {
+    if (wiperState === nextState) return true;
+    const allowed = ARCHIVE_FSM_TRANSITIONS[wiperState] || [];
+    if (!allowed.includes(nextState)) {
+      console.warn(`[XHit Archive] Invalid state transition: ${wiperState} -> ${nextState}`);
+      return false;
+    }
+    wiperState = nextState;
+    return true;
+  }
+
+  function isWiperActive() {
+    return wiperState === ArchiveWiperState.WIPING || wiperState === ArchiveWiperState.COOLDOWN;
+  }
+
   let allTweets = [];
   let filteredTweets = [];
   let activeFilterType = 'all';
-  let isWiping = false;
 
   const BEARER_TOKEN = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const DELETE_TWEET_QUERY_ID = 'VaenaVgh5q5ih7kvyVjgtg';
@@ -73,26 +109,34 @@ document.addEventListener('DOMContentLoaded', () => {
           allTweets = parseCSV(content);
         } else {
           // Twitter archive starts with window.YTD.tweets.part0 = [ ... ]
-          let jsonContent = content;
-          if (jsonContent.includes('=')) {
+          let jsonContent = content.trim();
+          if (!jsonContent.startsWith('[') && !jsonContent.startsWith('{') && jsonContent.includes('=')) {
             jsonContent = jsonContent.substring(jsonContent.indexOf('=') + 1).trim();
           }
           if (jsonContent.endsWith(';')) {
-            jsonContent = jsonContent.slice(0, -1);
+            jsonContent = jsonContent.slice(0, -1).trim();
           }
 
           const rawData = JSON.parse(jsonContent);
-          allTweets = rawData.map((item) => {
-            const t = item.tweet || item;
-            return {
-              id: String(t.id_str || t.id),
-              text: t.full_text || t.text || '',
-              date: new Date(t.created_at),
-              likes: parseInt(t.favorite_count || 0, 10),
-              retweets: parseInt(t.retweet_count || 0, 10),
-              status: 'pending' // pending | deleted | error
-            };
-          });
+          if (!Array.isArray(rawData)) {
+            throw new Error('Expected an array of tweet records.');
+          }
+          allTweets = rawData
+            .map((item) => {
+              const t = item.tweet || item;
+              const id = String(t.id_str || t.id || '').trim();
+              if (!/^\d+$/.test(id)) return null;
+              const parsedDate = new Date(t.created_at);
+              return {
+                id,
+                text: String(t.full_text || t.text || ''),
+                date: isNaN(parsedDate.getTime()) ? new Date() : parsedDate,
+                likes: parseInt(t.favorite_count || 0, 10) || 0,
+                retweets: parseInt(t.retweet_count || 0, 10) || 0,
+                status: 'pending' // pending | deleted | skipped
+              };
+            })
+            .filter(Boolean);
         }
 
         if (allTweets.length === 0) {
@@ -231,23 +275,47 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderTable() {
-    tweetsTbody.innerHTML = '';
+    tweetsTbody.textContent = '';
     const slice = filteredTweets.slice(0, 100);
+    const validStatuses = new Set(['pending', 'deleted', 'skipped', 'error']);
 
     slice.forEach((t) => {
       const tr = document.createElement('tr');
       tr.id = `tweet-row-${t.id}`;
-      tr.innerHTML = `
-        <td style="color: #9ca3af; font-family: ui-monospace, monospace; font-size: 12px;">${t.date.toLocaleDateString()}</td>
-        <td>
-          <a href="https://x.com/i/status/${t.id}" target="_blank" style="color: #60a5fa; text-decoration: none; font-weight: 500;">
-            ${escapeHtml(t.text.slice(0, 85))}${t.text.length > 85 ? '...' : ''}
-          </a>
-        </td>
-        <td style="font-weight: 700; color: #f472b6;">♥ ${t.likes}</td>
-        <td style="font-weight: 700; color: #34d399;">↻ ${t.retweets}</td>
-        <td><span class="status-badge ${t.status}">${t.status}</span></td>
-      `;
+
+      const tdDate = document.createElement('td');
+      tdDate.style.cssText = 'color: #9ca3af; font-family: ui-monospace, monospace; font-size: 12px;';
+      tdDate.textContent = t.date.toLocaleDateString();
+
+      const tdContent = document.createElement('td');
+      const link = document.createElement('a');
+      link.href = `https://x.com/i/status/${encodeURIComponent(t.id)}`;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.style.cssText = 'color: #60a5fa; text-decoration: none; font-weight: 500;';
+      link.textContent = t.text.slice(0, 85) + (t.text.length > 85 ? '...' : '');
+      tdContent.appendChild(link);
+
+      const tdLikes = document.createElement('td');
+      tdLikes.style.cssText = 'font-weight: 700; color: #f472b6;';
+      tdLikes.textContent = `♥ ${t.likes}`;
+
+      const tdRetweets = document.createElement('td');
+      tdRetweets.style.cssText = 'font-weight: 700; color: #34d399;';
+      tdRetweets.textContent = `↻ ${t.retweets}`;
+
+      const tdStatus = document.createElement('td');
+      const badge = document.createElement('span');
+      const safeStatus = validStatuses.has(t.status) ? t.status : 'pending';
+      badge.className = `status-badge ${safeStatus}`;
+      badge.textContent = safeStatus;
+      tdStatus.appendChild(badge);
+
+      tr.appendChild(tdDate);
+      tr.appendChild(tdContent);
+      tr.appendChild(tdLikes);
+      tr.appendChild(tdRetweets);
+      tr.appendChild(tdStatus);
       tweetsTbody.appendChild(tr);
     });
   }
@@ -279,11 +347,12 @@ document.addEventListener('DOMContentLoaded', () => {
     downloadBlob(blob, `xhit-tweets-backup-${getISODate()}.json`);
   });
 
-  // Export CSV Backup
+  // Export CSV Backup (neutralize CSV formula injection)
   btnExportCsv.addEventListener('click', () => {
     let csv = 'Tweet Id,Created At,Favorite Count,Retweet Count,Full Text\n';
     allTweets.forEach((t) => {
-      const escapedText = `"${t.text.replace(/"/g, '""')}"`;
+      const safeText = /^[=+\-@\t\r]/.test(t.text) ? `'${t.text}` : t.text;
+      const escapedText = `"${safeText.replace(/"/g, '""')}"`;
       csv += `${t.id},"${t.date.toISOString()}",${t.likes},${t.retweets},${escapedText}\n`;
     });
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -316,40 +385,53 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // Direct GraphQL API Call to Delete a Tweet
+  // Direct GraphQL API Call to Delete a Tweet (with timeout & error handling)
   async function callDeleteTweetAPI(tweetId, ct0) {
     const url = `https://x.com/i/api/graphql/${DELETE_TWEET_QUERY_ID}/DeleteTweet`;
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'authorization': BEARER_TOKEN,
-        'content-type': 'application/json',
-        'x-csrf-token': ct0,
-        'x-twitter-active-user': 'yes',
-        'x-twitter-auth-type': 'OAuth2Session'
-      },
-      body: JSON.stringify({
-        variables: { tweet_id: String(tweetId), dark_request: false },
-        queryId: DELETE_TWEET_QUERY_ID
-      })
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'include',
+        signal: controller.signal,
+        headers: {
+          'authorization': BEARER_TOKEN,
+          'content-type': 'application/json',
+          'x-csrf-token': ct0,
+          'x-twitter-active-user': 'yes',
+          'x-twitter-auth-type': 'OAuth2Session'
+        },
+        body: JSON.stringify({
+          variables: { tweet_id: String(tweetId), dark_request: false },
+          queryId: DELETE_TWEET_QUERY_ID
+        })
+      });
 
-    if (res.status === 429) {
-      return { rateLimited: true };
+      if (res.status === 429) {
+        return { rateLimited: true };
+      }
+      if (res.ok) {
+        return { success: true };
+      }
+      return { success: false, status: res.status };
+    } catch (err) {
+      return { success: false, reason: err.message };
+    } finally {
+      clearTimeout(timer);
     }
-    if (res.ok) {
-      return { success: true };
-    }
-    return { success: false, status: res.status };
   }
 
   // Batch Wipe Process with High-Throughput API Execution
   btnStartWipe.addEventListener('click', async () => {
-    if (isWiping) {
-      isWiping = false;
+    if (isWiperActive()) {
+      transitionWiperState(ArchiveWiperState.STOPPING);
       btnStartWipe.textContent = '⚡ Wipe Filtered Posts';
       progressStatus.textContent = 'Wiping halted by user.';
+      return;
+    }
+
+    if (wiperState === ArchiveWiperState.VERIFYING || wiperState === ArchiveWiperState.STOPPING) {
       return;
     }
 
@@ -358,12 +440,15 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
+    transitionWiperState(ArchiveWiperState.VERIFYING);
+
     // Verify session
     progressStatus.textContent = 'Verifying active Twitter session...';
     progressContainer.style.display = 'block';
 
     const session = await getSessionTokens();
     if (!session || !session.ct0) {
+      transitionWiperState(ArchiveWiperState.IDLE);
       alert('Active X (Twitter) login session not detected! Please ensure you are logged into x.com in this browser, then try again.');
       progressContainer.style.display = 'none';
       return;
@@ -371,11 +456,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const confirmed = confirm(`Are you sure you want to wipe ${filteredTweets.length} tweets from your Twitter account? This action calls Twitter's API directly and is permanent.`);
     if (!confirmed) {
+      transitionWiperState(ArchiveWiperState.IDLE);
       progressContainer.style.display = 'none';
       return;
     }
 
-    isWiping = true;
+    transitionWiperState(ArchiveWiperState.WIPING);
     btnStartWipe.textContent = '⏹ Stop Wipe';
     btnStartWipe.classList.remove('btn-primary');
     btnStartWipe.classList.add('btn-secondary');
@@ -384,48 +470,66 @@ document.addEventListener('DOMContentLoaded', () => {
     let deletedCount = 0;
     const total = filteredTweets.length;
 
-    for (const t of filteredTweets) {
-      if (!isWiping) break;
+    try {
+      for (const t of filteredTweets) {
+        if (!isWiperActive()) break;
 
-      progressStatus.textContent = `⚡ Wiping tweet ${processed + 1} of ${total} (ID: ${t.id})...`;
-      progressFill.style.width = `${Math.round(((processed + 1) / total) * 100)}%`;
+        progressStatus.textContent = `⚡ Wiping tweet ${processed + 1} of ${total} (ID: ${t.id})...`;
+        progressFill.style.width = `${Math.round(((processed + 1) / total) * 100)}%`;
 
-      const res = await callDeleteTweetAPI(t.id, session.ct0);
+        const res = await callDeleteTweetAPI(t.id, session.ct0);
 
-      if (res.rateLimited) {
-        progressStatus.textContent = '⚠️ Twitter rate limit encountered! Cooling down for 30s...';
-        for (let s = 30; s > 0 && isWiping; s--) {
-          progressStatus.textContent = `⏳ Cooling down: resuming in ${s}s...`;
-          await new Promise((r) => setTimeout(r, 1000));
+        if (res.rateLimited) {
+          transitionWiperState(ArchiveWiperState.COOLDOWN);
+          progressStatus.textContent = '⚠️ Twitter rate limit encountered! Cooling down for 30s...';
+          for (let s = 30; s > 0 && isWiperActive(); s--) {
+            progressStatus.textContent = `⏳ Cooling down: resuming in ${s}s...`;
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+          if (!isWiperActive()) break;
+          transitionWiperState(ArchiveWiperState.WIPING);
+          // Retry current item
+          const retryRes = await callDeleteTweetAPI(t.id, session.ct0);
+          if (retryRes.success) {
+            t.status = 'deleted';
+            deletedCount++;
+          } else {
+            t.status = 'skipped';
+          }
+        } else if (res.success) {
+          t.status = 'deleted';
+          deletedCount++;
+        } else {
+          t.status = 'skipped';
         }
-        if (!isWiping) break;
-        // Retry current item
-        const retryRes = await callDeleteTweetAPI(t.id, session.ct0);
-        t.status = retryRes.success ? 'deleted' : 'skipped';
-      } else if (res.success) {
-        t.status = 'deleted';
-        deletedCount++;
+
+        const rowBadge = document.querySelector(`#tweet-row-${t.id} .status-badge`);
+        if (rowBadge) {
+          rowBadge.className = `status-badge ${t.status}`;
+          rowBadge.textContent = t.status;
+        }
+
+        processed++;
+        // High-efficiency throughput delay (180ms - 250ms per tweet)
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      if (wiperState === ArchiveWiperState.STOPPING) {
+        transitionWiperState(ArchiveWiperState.IDLE);
+        progressStatus.textContent = `⏹ Stopped. Processed ${processed} posts (${deletedCount} wiped).`;
       } else {
-        t.status = 'skipped';
+        transitionWiperState(ArchiveWiperState.COMPLETED);
+        progressStatus.textContent = `✨ Done! Processed ${processed} posts (${deletedCount} wiped clean from Twitter).`;
+        progressFill.style.width = '100%';
       }
-
-      const rowBadge = document.querySelector(`#tweet-row-${t.id} .status-badge`);
-      if (rowBadge) {
-        rowBadge.className = `status-badge ${t.status}`;
-        rowBadge.textContent = t.status;
-      }
-
-      processed++;
-      // High-efficiency throughput delay (180ms - 250ms per tweet)
-      await new Promise((r) => setTimeout(r, 200));
+    } catch (err) {
+      transitionWiperState(ArchiveWiperState.ERROR);
+      progressStatus.textContent = `Error during wipe: ${err.message}`;
+    } finally {
+      btnStartWipe.textContent = '⚡ Wipe Filtered Posts';
+      btnStartWipe.classList.remove('btn-secondary');
+      btnStartWipe.classList.add('btn-primary');
     }
-
-    progressStatus.textContent = `✨ Done! Processed ${processed} posts (${deletedCount} wiped clean from Twitter).`;
-    progressFill.style.width = '100%';
-    btnStartWipe.textContent = '⚡ Wipe Filtered Posts';
-    btnStartWipe.classList.remove('btn-secondary');
-    btnStartWipe.classList.add('btn-primary');
-    isWiping = false;
   });
 
   function escapeHtml(str) {

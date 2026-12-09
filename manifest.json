@@ -53,8 +53,7 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "icons/*",
-        "archive/*"
+        "icons/*"
       ],
       "matches": [
         "https://x.com/*",
